@@ -1,147 +1,194 @@
-name: Prepare GSI Android 10 (J2 Prime)
+name: Prepare GSI J2P
 
 on:
   workflow_dispatch:
     inputs:
       gsi_name:
-        description: "Nama file hasil (tanpa spasi, contoh: LOS17-J2Prime)"
+        description: "Nama output"
         type: string
-        required: true
-        default: GSI-Android10-J2Prime
+        default: GSI-Q-J2P
       gsi_url:
-        description: "Direct download URL GSI (arm-aonly-vanilla)"
+        description: "Direct URL GSI arm-aonly"
         type: string
         required: true
-      enable_go_low_ram:
-        description: "Aktifkan profil Android Go (ro.config.low_ram=true)"
+      low_ram:
+        description: "Android Go (low_ram=true)"
         type: boolean
         default: true
-      debloat_light:
-        description: "Hapus aplikasi bawaan tidak penting (print, wallpaper hidup)"
+      debloat:
+        description: "Hapus bloat ringan"
         type: boolean
         default: true
-      max_system_mb:
-        description: "Batas aman ukuran system.img dalam MB (default 2150)"
+      max_mb:
+        description: "Batas ukuran MB"
         type: string
         default: "2150"
-      force_redownload:
-        description: "Abaikan cache dan unduh ulang file GSI"
-        type: boolean
-        default: false
-
-concurrency:
-  group: prepare-gsi-j2p-${{ github.ref }}
-  cancel-in-progress: true
 
 permissions:
   contents: write
 
 jobs:
-  prepare-gsi:
+  gsi:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
-      - name: Siapkan ruang kerja, dependensi & ID cache
+      - name: Setup
         env:
-          GSI_URL: ${{ inputs.gsi_url }}
+          U: ${{ inputs.gsi_url }}
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            aria2 curl xz-utils gzip p7zip-full file \
-            e2fsprogs android-sdk-libsparse-utils
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xz-utils gzip p7zip-full file e2fsprogs android-sdk-libsparse-utils
+          W="$RUNNER_TEMP/gsi"
+          mkdir -p "$W/in" "$W/w" "$W/m" "$W/out"
+          U=$(printf '%s' "$U" | tr -d '[:space:]')
+          H=$(printf '%s' "$U" | sha256sum | cut -c1-12)
+          printf 'W=%s\nH=%s\n' "$W" "$H" >> "$GITHUB_ENV"
 
-          for tool in e2fsck resize2fs tune2fs simg2img; do
-            command -v "$tool" >/dev/null || {
-              echo "ERROR: Tool '$tool' tidak ditemukan."
-              exit 1
-            }
-          done
-
-          AVAIL_MNT=$(df -BG --output=avail /mnt 2>/dev/null | tail -1 | tr -dc '0-9' || echo 0)
-          if [ "${AVAIL_MNT:-0}" -ge 10 ] && [ -d /mnt ]; then
-            WORK_DIR="/mnt/gsi_work"
-            sudo mkdir -p "$WORK_DIR"
-            sudo chown "$(id -u):$(id -g)" "$WORK_DIR"
-          else
-            WORK_DIR="${RUNNER_TEMP}/gsi_work"
-            mkdir -p "$WORK_DIR"
-          fi
-
-          mkdir -p "$WORK_DIR/in" "$WORK_DIR/work" "$WORK_DIR/mnt" "$WORK_DIR/out"
-          URL_HASH=$(printf '\%s' "$GSI_URL" | sha256sum | cut -c1-12)
-
-          echo "WORK_DIR=$WORK_DIR" >> "$GITHUB_ENV"
-          echo "URL_HASH=$URL_HASH" >> "$GITHUB_ENV"
-          echo "Ruang kerja: $WORK_DIR \vert{} Cache ID: gsi-raw-$URL_HASH"
-          df -h "$WORK_DIR"
-
-      - name: Cek cache unduhan GSI
-        id: gsi-cache
-        if: inputs.force_redownload != true
+      - name: Cache Restore
+        id: c
         uses: actions/cache/restore@v4
         with:
-          path: ${{ env.WORK_DIR }}/in/downloaded
-          key: gsi-raw-${{ env.URL_HASH }}
+          path: ${{ env.W }}/in/raw
+          key: gsi-${{ env.H }}
 
-      - name: Unduh cepat & validasi file GSI (jika belum ada di cache)
-        if: inputs.force_redownload == true || steps.gsi-cache.outputs.cache-hit != 'true'
+      - name: Download
+        if: steps.c.outputs.cache-hit != 'true'
         env:
-          GSI_URL: ${{ inputs.gsi_url }}
+          U: ${{ inputs.gsi_url }}
         run: |
           set -euo pipefail
-          case "$GSI_URL" in
+          U=$(printf '%s' "$U" | tr -d '[:space:]')
+          case "$U" in
             http://*|https://*) ;;
-            *)
-              echo "ERROR: URL harus diawali http:// atau https://"
-              exit 1
-              ;;
+            *) echo "URL invalid"; exit 1 ;;
           esac
-
-          IN_FILE="$WORK_DIR/in/downloaded"
-          if ! aria2c -x 8 -s 8 -k 1M --file-allocation=none \
-            --max-tries=3 --retry-wait=5 --allow-overwrite=true \
-            --auto-file-renaming=false -U "Mozilla/5.0" \
-            -d "$WORK_DIR/in" -o downloaded "$GSI_URL"; then
-            echo "aria2c gagal, mencoba ulang dengan curl..."
-            curl -fSL --retry 3 --connect-timeout 20 \
-              -A "Mozilla/5.0" -o "$IN_FILE" "$GSI_URL"
-          fi
-
-          SIZE_BYTES=$(stat -c\%s "$IN_FILE")
-          SIZE_MB=$(( SIZE_BYTES / 1048576 ))
-          FTYPE=$(file -b "$IN_FILE")
-          echo "Ukuran unduhan: ${SIZE_MB} MB"
-          echo "Tipe file: $FTYPE"
-
-          if echo "$FTYPE" | grep -qi "HTML"; then
-            rm -f "$IN_FILE"
-            echo "ERROR: Link mengarah ke halaman HTML, bukan file GSI."
-            exit 1
-          fi
-          if [ "$SIZE_MB" -lt 100 ]; then
-            rm -f "$IN_FILE"
-            echo "ERROR: Ukuran file terlalu kecil (${SIZE_MB} MB)."
+          curl -fSL --retry 3 -A "Mozilla/5.0" -o "$W/in/raw" "$U"
+          SZ=$(( $(stat -c%s "$W/in/raw") / 1048576 ))
+          FT=$(file -b "$W/in/raw")
+          echo "Size: ${SZ}MB | $FT"
+          if echo "$FT" | grep -i html >/dev/null || [ "$SZ" -lt 100 ]; then
+            rm -f "$W/in/raw"
+            echo "Link bukan file GSI valid"
             exit 1
           fi
 
-      - name: Simpan file GSI ke cache sebelum tahap edit
-        if: inputs.force_redownload != true && steps.gsi-cache.outputs.cache-hit != 'true'
+      - name: Cache Save
+        if: steps.c.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: ${{ env.WORK_DIR }}/in/downloaded
-          key: gsi-raw-${{ env.URL_HASH }}
+          path: ${{ env.W }}/in/raw
+          key: gsi-${{ env.H }}
 
-      - name: Ekstrak, validasi 32-bit, terapkan Android Go & rapikan ukuran
+      - name: Process
         env:
-          GSI_NAME: ${{ inputs.gsi_name }}
-          LOW_RAM: ${{ inputs.enable_go_low_ram }}
-          DEBLOAT: ${{ inputs.debloat_light }}
-          MAX_MB: ${{ inputs.max_system_mb }}
-          CACHE_HIT: ${{ steps.gsi-cache.outputs.cache-hit || 'false' }}
+          N: ${{ inputs.gsi_name }}
+          GO: ${{ inputs.low_ram }}
+          DB: ${{ inputs.debloat }}
+          MAX: ${{ inputs.max_mb }}
         run: |
           set -euo pipefail
+          case "$MAX" in ''|*[!0-9]*) echo "max_mb error"; exit 1 ;; esac
+          IN="$W/in/raw"
+          C="$W/w/c.img"
+          R="$W/w/sys.img"
+          M="$W/m"
+          REP="$W/out/report.txt"
+          trap 'mountpoint -q "$M" && sudo umount -l "$M" || true' EXIT
+          fsck_ok() {
+            local rc=0
+            sudo e2fsck -f -y "$1" || rc=$?
+            [ "$rc" -lt 4 ] || { echo "e2fsck rc=$rc"; exit "$rc"; }
+          }
+          FT=$(file -b "$IN")
+          case "$FT" in
+            *XZ*|*xz*) xz -dc "$IN" > "$C" ;;
+            *gzip*) gzip -dc "$IN" > "$C" ;;
+            *Zip*)
+              mkdir -p "$W/w/u"
+              7z x "$IN" -o"$W/w/u" -y >/dev/null
+              F=$(find "$W/w/u" -type f -iname '*.img' -printf '%s %p\n' | sort -nr | head -n1 | cut -d' ' -f2-)
+              test -n "$F"
+              mv "$F" "$C" ;;
+            *) cp "$IN" "$C" ;;
+          esac
+          rm -f "$IN"
+          CT=$(file -b "$C")
+          echo "Image: $CT"
+          if echo "$CT" | grep -i sparse >/dev/null; then
+            simg2img "$C" "$R" && rm -f "$C"
+          elif echo "$CT" | grep -iE 'ext[234]' >/dev/null; then
+            mv "$C" "$R"
+          else
+            echo "Format ditolak: $CT"; exit 1
+          fi
+          if sudo tune2fs -l "$R" | grep -F shared_blocks >/dev/null; then
+            sudo e2fsck -f -y -E unshare_blocks "$R" || true
+            if sudo tune2fs -l "$R" | grep -F shared_blocks >/dev/null; then
+              echo "Gagal unshare_blocks"; exit 1
+            fi
+          fi
+          fsck_ok "$R"
+          SZ=$(( $(stat -c%s "$R") / 1048576 + 200 ))
+          truncate -s "${SZ}M" "$R"
+          fsck_ok "$R" && sudo resize2fs "$R"
+          sudo mount -t ext4 -o loop,rw "$R" "$M"
+          if [ -f "$M/system/build.prop" ] && [ ! -f "$M/build.prop" ]; then
+            echo "GSI A/B ditolak (wajib arm-aonly)"; exit 1
+          fi
+          P="$M/build.prop"
+          test -f "$P"
+          ABI=$(sudo grep -m1 -E '^ro\.(system\.)?product\.cpu\.abi=' "$P" | cut -d= -f2 | tr -d '\r' || true)
+          VER=$(sudo grep -m1 -E '^ro\.(system\.)?build\.version\.release=' "$P" | cut -d= -f2 | tr -d '\r' || true)
+          echo "Android: $VER | ABI: $ABI"
+          if [ -n "$ABI" ] && [[ "$ABI" != armeabi* ]]; then
+            echo "ABI ditolak: $ABI"; exit 1
+          fi
+          if [ "$DB" = "true" ]; then
+            for b in "$M/app" "$M/product/app"; do
+              for k in BasicDreams PhotoTable LiveWallpapersPicker EasterEgg PrintRecommendationService PrintSpooler BookmarkProvider PartnerBookmarksProvider; do
+                sudo rm -rf "$b/$k"
+              done
+            done
+          fi
+          if [ "$GO" = "true" ]; then
+            T=$(mktemp)
+            sudo grep -v '^ro\.config\.low_ram=' "$P" > "$T" || true
+            printf '\nro.config.low_ram=true\n' >> "$T"
+            sudo tee "$P" < "$T" >/dev/null
+            rm -f "$T"
+            sudo chmod 0644 "$P" && sudo chown 0:0 "$P"
+          fi
+          {
+            echo "Output: $N | Android: $VER | ABI: $ABI"
+            echo "Go: $GO | Debloat: $DB"
+            sudo du -sh "$M"/app/* "$M"/priv-app/* 2>/dev/null | sort -hr | head -n 12 || true
+          } > "$REP"
+          sync && sudo umount "$M"
+          fsck_ok "$R" && sudo resize2fs -M "$R"
+          MIN=$(( ($(stat -c%s "$R") + 1048575) / 1048576 ))
+          if [ $(( MIN + 64 )) -le "$MAX" ]; then
+            truncate -s "$(( MIN + 64 ))M" "$R"
+            fsck_ok "$R" && sudo resize2fs "$R"
+          fi
+          FB=$(stat -c%s "$R")
+          FM=$(( (FB + 1048575) / 1048576 ))
+          echo "Final: ${FM}MB (max ${MAX}MB)" | tee -a "$REP"
+          cat "$REP" >> "$GITHUB_STEP_SUMMARY"
+          [ "$FM" -le "$MAX" ] || { echo "Melebihi ${MAX}MB"; exit 1; }
+          SAFE=$(printf '%s' "$N" | tr -cd 'A-Za-z0-9._-')
+          [ -n "$SAFE" ] || SAFE=GSI-Q-J2P
+          OUT="$W/out/${SAFE}-system.img"
+          sudo chown "$(id -u):$(id -g)" "$R"
+          mv "$R" "$OUT"
+          if [ "$FB" -gt 2044723200 ]; then
+            xz -T0 -3 "$OUT" && OUT="${OUT}.xz"
+          fi
+          (cd "$W/out" && sha256sum "$(basename "$OUT")" > sha256sums.txt)
 
-          case "$MAX_MB" in
-            ''|*[!0-9]*)
-              echo "ERROR
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: gsi-${{ github.run_number }}
+          name: "${{ inputs.gsi_name }} #${{ github.run_number }}"
+          files: ${{ env.W }}/out/*
