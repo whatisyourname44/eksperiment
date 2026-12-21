@@ -9,7 +9,7 @@ on:
         required: true
         default: GSI-Android10-J2Prime
       gsi_url:
-        description: "Direct download URL GSI (arm-aonly-vanilla, bukan halaman web)"
+        description: "Direct download URL GSI (arm-aonly-vanilla)"
         type: string
         required: true
       enable_go_low_ram:
@@ -17,7 +17,7 @@ on:
         type: boolean
         default: true
       debloat_light:
-        description: "Hapus aplikasi bawaan tidak penting (wallpaper hidup, print, dll)"
+        description: "Hapus aplikasi bawaan tidak penting (print, wallpaper hidup)"
         type: boolean
         default: true
       max_system_mb:
@@ -48,7 +48,15 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            aria2 curl xz-utils gzip p7zip-full file e2fsprogs android-sdk-libsparse-utils
+            aria2 curl xz-utils gzip p7zip-full file \
+            e2fsprogs android-sdk-libsparse-utils
+
+          for tool in e2fsck resize2fs tune2fs simg2img; do
+            command -v "$tool" >/dev/null || {
+              echo "ERROR: Tool '$tool' tidak ditemukan."
+              exit 1
+            }
+          done
 
           AVAIL_MNT=$(df -BG --output=avail /mnt 2>/dev/null | tail -1 | tr -dc '0-9' || echo 0)
           if [ "${AVAIL_MNT:-0}" -ge 10 ] && [ -d /mnt ]; then
@@ -76,7 +84,7 @@ jobs:
           path: ${{ env.WORK_DIR }}/in/downloaded
           key: gsi-raw-${{ env.URL_HASH }}
 
-      - name: Unduh cepat & validasi file GSI (hanya jika belum ada di cache)
+      - name: Unduh cepat & validasi file GSI (jika belum ada di cache)
         if: inputs.force_redownload == true || steps.gsi-cache.outputs.cache-hit != 'true'
         env:
           GSI_URL: ${{ inputs.gsi_url }}
@@ -96,7 +104,8 @@ jobs:
             --auto-file-renaming=false -U "Mozilla/5.0" \
             -d "$WORK_DIR/in" -o downloaded "$GSI_URL"; then
             echo "aria2c gagal, mencoba ulang dengan curl..."
-            curl -fSL --retry 3 --connect-timeout 20 -A "Mozilla/5.0" -o "$IN_FILE" "$GSI_URL"
+            curl -fSL --retry 3 --connect-timeout 20 \
+              -A "Mozilla/5.0" -o "$IN_FILE" "$GSI_URL"
           fi
 
           SIZE_BYTES=$(stat -c\%s "$IN_FILE")
@@ -107,12 +116,12 @@ jobs:
 
           if echo "$FTYPE" | grep -qi "HTML"; then
             rm -f "$IN_FILE"
-            echo "ERROR: Link mengarah ke halaman web (HTML), bukan direct download file GSI."
+            echo "ERROR: Link mengarah ke halaman HTML, bukan file GSI."
             exit 1
           fi
           if [ "$SIZE_MB" -lt 100 ]; then
             rm -f "$IN_FILE"
-            echo "ERROR: Ukuran file terlalu kecil (${SIZE_MB} MB). Cek ulang direct link GSI."
+            echo "ERROR: Ukuran file terlalu kecil (${SIZE_MB} MB)."
             exit 1
           fi
 
@@ -132,187 +141,7 @@ jobs:
           CACHE_HIT: ${{ steps.gsi-cache.outputs.cache-hit || 'false' }}
         run: |
           set -euo pipefail
-          IN_FILE="$WORK_DIR/in/downloaded"
-          CAND="$WORK_DIR/work/candidate.img"
-          RAW_IMG="$WORK_DIR/work/system.raw.img"
-          MNT="$WORK_DIR/mnt"
-          REPORT="$WORK_DIR/out/gsi_report.txt"
 
-          test -s "$IN_FILE"
-
-          cleanup() {
-            if [ -d "$MNT" ] && mountpoint -q "$MNT"; then
-              sudo umount "$MNT" || sudo umount -l "$MNT" || true
-            fi
-          }
-          trap cleanup EXIT
-
-          run_fsck() {
-            local img="$1"
-            local rc=0
-            sudo e2fsck -fy "$img" \vert{}\vert{} rc=$?
-            if [ "$rc" -ge 4 ]; then
-              echo "ERROR: e2fsck gagal dengan kode $rc"
-              exit "$rc"
-            fi
-          }
-
-          FTYPE=$(file -b "$IN_FILE")
-          case "$FTYPE" in
-            *"XZ compressed"*)
-              xz -dc "$IN_FILE" > "$CAND"
-              ;;
-            *"gzip compressed"*)
-              gzip -dc "$IN_FILE" > "$CAND"
-              ;;
-            *"Zip archive"*)
-              mkdir -p "$WORK_DIR/work/unzipped"
-              7z x "$IN_FILE" -o"$WORK_DIR/work/unzipped" -y >/dev/null
-              FOUND_IMG=$(find "$WORK_DIR/work/unzipped" -type f -iname "*.img" -printf '%s %p\n' | sort -nr | awk 'NR==1{best=$0} END{if (best!="") {sub(/^[^ ]+ /,"",best); print best}}')
-              if [ -z "${FOUND_IMG:-}" ]; then
-                echo "ERROR: Tidak ditemukan file .img di dalam arsip ZIP."
-                exit 1
-              fi
-              mv "$FOUND_IMG" "$CAND"
-              ;;
-            *)
-              cp "$IN_FILE" "$CAND"
-              ;;
-          esac
-          rm -f "$IN_FILE"
-
-          CTYPE=$(file -b "$CAND")
-          echo "Tipe image hasil ekstrak: $CTYPE"
-          if echo "$CTYPE" | grep -qi "Android sparse image"; then
-            simg2img "$CAND" "$RAW_IMG"
-            rm -f "$CAND"
-          elif echo "$CTYPE" | grep -qiE "ext[234] filesystem"; then
-            mv "$CAND" "$RAW_IMG"
-          else
-            echo "ERROR: Format image tidak dikenali sebagai ext4/sparse: $CTYPE"
-            exit 1
-          fi
-
-          if sudo tune2fs -l "$RAW_IMG" 2>/dev/null | grep -q "shared_blocks"; then
-            echo "Menonaktifkan shared_blocks agar image bisa diedit..."
-            sudo e2fsck -E unshare_blocks -fy "$RAW_IMG" || true
-          fi
-
-          run_fsck "$RAW_IMG"
-          CUR_MB=$(( $(stat -c\%s "$RAW_IMG") / 1048576 ))
-          TMP_MB=$(( CUR_MB + 200 ))
-          truncate -s "${TMP_MB}M" "$RAW_IMG"
-          run_fsck "$RAW_IMG"
-          sudo resize2fs "$RAW_IMG"
-
-          sudo mount -t ext4 -o loop,rw "$RAW_IMG" "$MNT"
-
-          if [ -f "$MNT/system/build.prop" ] && [ ! -f "$MNT/build.prop" ]; then
-            echo "ERROR: GSI ini bertipe A/B (system-as-root), bukan A-only!"
-            echo "Gunakan file GSI bertuliskan 'arm-aonly' untuk Samsung J2 Prime."
-            exit 1
-          fi
-
-          PROP_FILE="$MNT/build.prop"
-          if [ ! -f "$PROP_FILE" ]; then
-            echo "ERROR: build.prop tidak ditemukan di root image."
-            exit 1
-          fi
-
-          ABI=$(sudo grep -m1 -E "^(ro\.product\.cpu\.abi|ro\.system\.product\.cpu\.abi)=" "$PROP_FILE" | cut -d'=' -f2 | tr -d '\r' || true)
-          ANDROID_VER=$(sudo grep -m1 -E "^(ro\.build\.version\.release|ro\.system\.build\.version\.release)=" "$PROP_FILE" | cut -d'=' -f2 | tr -d '\r' || true)
-
-          echo "Versi Android terdeteksi: ${ANDROID_VER:-tidak diketahui}"
-          echo "CPU ABI terdeteksi: ${ABI:-tidak diketahui}"
-
-          if [ -n "$ABI" ] && [[ "$ABI" != armeabi* ]]; then
-            echo "ERROR: Arsitektur GSI ini adalah '${ABI}'. J2 Prime WAJIB armeabi-v7a (32-bit arm)!"
-            exit 1
-          fi
-
-          if [ "$DEBLOAT" = "true" ]; then
-            for base in "$MNT/app" "$MNT/product/app"; do
-              for pkg in BasicDreams PhotoTable LiveWallpapersPicker EasterEgg PrintRecommendationService PrintSpooler BookmarkProvider PartnerBookmarksProvider; do
-                if [ -d "$base/$pkg" ]; then
-                  echo "Menghapus bloat aman: $base/$pkg"
-                  sudo rm -rf "$base/$pkg"
-                fi
-              done
-            done
-          fi
-
-          if [ "$LOW_RAM" = "true" ]; then
-            sudo sh -c "echo '' >> '$PROP_FILE'"
-            sudo sed -i '/^ro\.config\.low_ram=/d' "$PROP_FILE"
-            echo "ro.config.low_ram=true" | sudo tee -a "$PROP_FILE" >/dev/null
-            sudo chmod 0644 "$PROP_FILE"
-            sudo chown 0:0 "$PROP_FILE"
-          fi
-
-          {
-            echo "=== Laporan GSI J2 Prime ==="
-            echo "Nama output      : ${GSI_NAME}"
-            echo "Cache hit        : ${CACHE_HIT}"
-            echo "Versi Android    : ${ANDROID_VER:-tidak diketahui}"
-            echo "CPU ABI          : ${ABI:-tidak diketahui}"
-            echo "Android Go aktif : ${LOW_RAM}"
-            echo "Debloat ringan   : ${DEBLOAT}"
-            echo ""
-            echo "--- Isi folder terbesar (top level) ---"
-            (sudo du -sh "$MNT"/* 2>/dev/null | sort -hr | head -n 15) || true
-            echo ""
-            echo "--- Aplikasi terbesar (/app & /priv-app) ---"
-            (sudo du -sh "$MNT"/app/* "$MNT"/priv-app/* 2>/dev/null | sort -hr | head -n 15) || true
-          } > "$REPORT"
-
-          sync
-          sudo umount "$MNT"
-
-          run_fsck "$RAW_IMG"
-          sudo resize2fs -M "$RAW_IMG"
-          MIN_MB=$(( ($(stat -c\%s "$RAW_IMG") + 1048575) / 1048576 ))
-          if [ $(( MIN_MB + 64 )) -le "$MAX_MB" ]; then
-            truncate -s "$((MIN_MB + 64))M" "$RAW_IMG"
-            run_fsck "$RAW_IMG"
-            sudo resize2fs "$RAW_IMG"
-          fi
-
-          FINAL_BYTES=$(stat -c\%s "$RAW_IMG")
-          FINAL_MB=$(( (FINAL_BYTES + 1048575) / 1048576 ))
-          echo "Ukuran akhir image: ${FINAL_MB} MB (batas aman: ${MAX_MB} MB)" \vert{} tee -a "$REPORT"
-
-          if [ "$FINAL_MB" -gt "$MAX_MB" ]; then
-            echo "ERROR: Ukuran image akhir (${FINAL_MB} MB) melebihi batas${MAX_MB} MB."
-            cat "$REPORT"
-            cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-
-          SAFE_NAME=$(echo "$GSI_NAME" | tr -cd 'A-Za-z0-9._-')
-          OUT_IMG="$WORK_DIR/out/${SAFE_NAME}-system.img"
-          mv "$RAW_IMG" "$OUT_IMG"
-
-          if [ "$FINAL_BYTES" -gt 2044723200 ]; then
-            echo "Ukuran mendekati batas 2 GiB GitHub Releases, mengompresi paralel (.img.xz)..." | tee -a "$REPORT"
-            xz -T0 -3 "$OUT_IMG"
-            OUT_FILE="${OUT_IMG}.xz"
-          else
-            OUT_FILE="$OUT_IMG"
-          fi
-
-          (cd "$WORK_DIR/out" && sha256sum "$(basename "$OUT_FILE")" > sha256sums.txt)
-          cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
-          ls -lh "$WORK_DIR/out"
-
-      - name: Publikasikan hasil ke GitHub Releases
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: gsi-${{ github.run_number }}
-          name: "${{ inputs.gsi_name }} (Run #${{ github.run_number }})"
-          body: |
-            Hasil persiapan image GSI untuk **Samsung Galaxy J2 Prime (`grandpplte`)**.
-            - **Cache unduhan dipakai:** ${{ steps.gsi-cache.outputs.cache-hit == 'true' }}
-            - **Android Go (`low_ram=true`):** ${{ inputs.enable_go_low_ram }}
-            - **Debloat ringan:** ${{ inputs.debloat_light }}
-            - **Catatan penting:** File ini adalah `system.img` saja — wajib dipasangkan dengan paket **`boot.img` + Vendor Android 10** untuk J2 Prime serta lakukan **backup TWRP** terlebih dahulu sebelum *flashing*.
-          files: ${{ env.WORK_DIR }}/out/*
+          case "$MAX_MB" in
+            ''|*[!0-9]*)
+              echo "ERROR
