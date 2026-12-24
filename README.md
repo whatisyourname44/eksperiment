@@ -1,2 +1,2 @@
 # eksperiment
-oke 
+gsi j2 prime 
